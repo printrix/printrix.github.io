@@ -1,0 +1,96 @@
+# Builds the PRINTRIX website from https://github.com/alimul-avro/printrix and publishes it here.
+# It looks for new code every hour. To publish at once, open Actions and choose "Run workflow".
+name: Publish website
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/publish.yml"]
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+
+env:
+  SITE_ORIGIN: https://printrix.github.io
+  SITE_BASE: /
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      build: ${{ steps.source.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: source
+        run: |
+          sha=$(git ls-remote https://github.com/alimul-avro/printrix refs/heads/main | cut -f1)
+          test -n "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$sha" = "$(cat published-version.txt 2>/dev/null)" ]; then
+            echo "Nothing new to publish."
+          else
+            echo "build=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    needs: check
+    if: needs.check.outputs.build == 'yes'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: alimul-avro/printrix
+          ref: ${{ needs.check.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build:site
+        env:
+          GOOGLE_SITE_VERIFICATION: ${{ vars.GOOGLE_SITE_VERIFICATION }}
+          BING_SITE_VERIFICATION: ${{ vars.BING_SITE_VERIFICATION }}
+      - run: npm run check:site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site-dist
+          include-hidden-files: true
+      - id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Tell Bing and Yandex which pages exist
+        continue-on-error: true
+        run: |
+          for host in api.indexnow.org yandex.com; do
+            curl -sS -w "$host answered %{http_code}\n" -H 'Content-Type: application/json; charset=utf-8' \
+              --data @site-dist/indexnow.json "https://$host/indexnow" || true
+          done
+
+  record:
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          echo "${{ needs.check.outputs.sha }}" > published-version.txt
+          git add published-version.txt
+          git diff --cached --quiet && exit 0
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Published ${{ needs.check.outputs.sha }}"
+          git push
